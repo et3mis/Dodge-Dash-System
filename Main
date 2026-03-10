@@ -1,0 +1,350 @@
+-- Dodge + Dash + Front Roll (ONE LocalScript) | StarterCharacterScripts
+
+local Players = game:GetService("Players")
+local ContextActionService = game:GetService("ContextActionService")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+
+local player = Players.LocalPlayer
+
+local AnimIds = {
+	DashFront = YOUR ID,
+	DashBack  = YOUR ID,
+	DashLeft  = YOUR ID,
+	DashRight = YOUR ID,
+
+	DodgeLeft  = YOUR ID,
+	DodgeRight = YOUR ID,
+
+	DashFrontHit = YOUR ID,
+	FrontRoll    = YOUR ID,
+}
+
+local BINDS = {
+	Dash = Enum.KeyCode.Q,
+	DodgeLeft = Enum.KeyCode.Z,
+	DodgeRight = Enum.KeyCode.X,
+	Roll = Enum.KeyCode.C,
+}
+
+local DASH_SPEED, DASH_TIME, DASH_COOLDOWN = 85, 0.18, 0.55
+local DODGE_SPEED, DODGE_TIME, DODGE_COOLDOWN = 70, 0.15, 0.40
+local ROLL_SPEED, ROLL_TIME, ROLL_COOLDOWN = 78, 0.35, 0.95
+
+local IFRAME_ON = true
+
+-- smooth transitions (NO speed changes)
+local FADE_IN = 0.16
+local FADE_OUT = 0.16
+local WEIGHT_IN = 0.14
+local WEIGHT_OUT = 0.14
+
+-- mover ramp (the old stutter came from ease-out being too long)
+local EASE_IN = 0.05
+local EASE_OUT = 0.025
+local RELEASE_ALPHA = 0.30 -- when easing out and alpha drops under this, release mover immediately
+
+local character, humanoid, hrp, animator
+local tracks = {}
+local currentTrack
+
+local busy = false
+local cdDashUntil, cdDodgeUntil, cdRollUntil = 0, 0, 0
+local token = 0
+
+local dashAtt, dashLV
+local moveConn
+
+local function now() return os.clock() end
+local function cam() return workspace.CurrentCamera end
+
+local function canAct()
+	return character and humanoid and hrp
+		and humanoid.Health > 0
+		and not humanoid.Sit
+		and character:GetAttribute("MovementLocked") ~= true
+end
+
+local function ensureAnimator(h)
+	local a = h:FindFirstChildOfClass("Animator")
+	if not a then
+		a = Instance.new("Animator")
+		a.Parent = h
+	end
+	return a
+end
+
+local function loadAnims()
+	table.clear(tracks)
+	for name, id in pairs(AnimIds) do
+		if typeof(id) == "number" and id ~= 0 then
+			local anim = Instance.new("Animation")
+			anim.AnimationId = ("rbxassetid://%d"):format(id)
+			local ok, tr = pcall(function() return animator:LoadAnimation(anim) end)
+			if ok and tr then
+				tr.Priority = Enum.AnimationPriority.Action
+				tracks[name] = tr
+			end
+			anim:Destroy()
+		end
+	end
+end
+
+local function stopCurrent()
+	if currentTrack and currentTrack.IsPlaying then
+		pcall(function()
+			currentTrack:AdjustWeight(0, WEIGHT_OUT)
+			currentTrack:Stop(FADE_OUT)
+		end)
+	end
+	currentTrack = nil
+end
+
+local function play(name)
+	local tr = tracks[name]
+	if not tr then return end
+	stopCurrent()
+	currentTrack = tr
+	pcall(function()
+		tr:Play(FADE_IN, 1, 1)
+		tr:AdjustWeight(1, WEIGHT_IN)
+	end)
+end
+
+local function setIFrames(on)
+	if IFRAME_ON and character then
+		character:SetAttribute("IFrames", on and true or false)
+	end
+end
+
+local function flat(v) return Vector3.new(v.X, 0, v.Z) end
+
+local function basis()
+	local c = cam()
+	local cf = (c and c.CFrame) or hrp.CFrame
+	local f = flat(cf.LookVector)
+	local r = flat(cf.RightVector)
+	if f.Magnitude < 0.05 then f = flat(hrp.CFrame.LookVector) end
+	if r.Magnitude < 0.05 then r = flat(hrp.CFrame.RightVector) end
+	return f.Unit, r.Unit
+end
+
+local function dashDirAndAnim()
+	local f, r = basis()
+
+	local w = UserInputService:IsKeyDown(Enum.KeyCode.W) or UserInputService:IsKeyDown(Enum.KeyCode.Up)
+	local s = UserInputService:IsKeyDown(Enum.KeyCode.S) or UserInputService:IsKeyDown(Enum.KeyCode.Down)
+	local a = UserInputService:IsKeyDown(Enum.KeyCode.A) or UserInputService:IsKeyDown(Enum.KeyCode.Left)
+	local d = UserInputService:IsKeyDown(Enum.KeyCode.D) or UserInputService:IsKeyDown(Enum.KeyCode.Right)
+
+	if w and not s then return f, "DashFront", true end
+	if s and not w then return -f, "DashBack", false end
+	if a and not d then return -r, "DashLeft", false end
+	if d and not a then return r, "DashRight", false end
+
+	if w then return f, "DashFront", true end
+	if s then return -f, "DashBack", false end
+	if a then return -r, "DashLeft", false end
+	if d then return r, "DashRight", false end
+
+	return f, "DashFront", true
+end
+
+local function ensureMover()
+	if not hrp then return end
+	if dashAtt and dashAtt.Parent == hrp and dashLV and dashLV.Parent == hrp then return end
+
+	if dashLV then pcall(function() dashLV:Destroy() end) end
+	if dashAtt then pcall(function() dashAtt:Destroy() end) end
+
+	dashAtt = Instance.new("Attachment")
+	dashAtt.Name = "DashAttach"
+	dashAtt.Parent = hrp
+
+	dashLV = Instance.new("LinearVelocity")
+	dashLV.Name = "DashLV"
+	dashLV.Attachment0 = dashAtt
+	dashLV.RelativeTo = Enum.ActuatorRelativeTo.World
+	dashLV.MaxForce = 120000
+	dashLV.VectorVelocity = Vector3.zero
+	dashLV.Enabled = false
+	dashLV.Parent = hrp
+end
+
+local function stopMover()
+	if moveConn then moveConn:Disconnect() moveConn = nil end
+	if dashLV then
+		dashLV.VectorVelocity = Vector3.zero
+		dashLV.Enabled = false
+	end
+end
+
+local function driveMover(dir, speed, duration)
+	ensureMover()
+	stopMover()
+
+	dashLV.Enabled = true
+	local startT = now()
+	local endT = startT + duration
+
+	local inEnd = startT + math.min(EASE_IN, duration * 0.45)
+	local outStart = endT - math.min(EASE_OUT, duration * 0.45)
+
+	moveConn = RunService.Heartbeat:Connect(function()
+		if not dashLV or not dashLV.Parent then stopMover() return end
+		local t = now()
+
+		if t >= endT then
+			stopMover()
+			return
+		end
+
+		local alpha = 1
+		local easingOut = false
+
+		if t < inEnd then
+			alpha = (t - startT) / (inEnd - startT)
+		elseif t > outStart then
+			easingOut = true
+			alpha = (endT - t) / (endT - outStart)
+		end
+
+		if alpha < 0 then alpha = 0 end
+		if alpha > 1 then alpha = 1 end
+
+		-- IMPORTANT: release control early on the tail so you can move instantly
+		if easingOut and alpha <= RELEASE_ALPHA then
+			stopMover()
+			return
+		end
+
+		dashLV.VectorVelocity = dir * (speed * alpha)
+	end)
+end
+
+local function doAction(animName, dir, speed, duration, checkFrontHit)
+	if busy or not canAct() then return end
+
+	busy = true
+	token += 1
+	local my = token
+
+	setIFrames(true)
+	play(animName)
+	driveMover(dir, speed, duration)
+
+	if checkFrontHit and tracks.DashFrontHit then
+		task.spawn(function()
+			local rp = RaycastParams.new()
+			rp.FilterType = Enum.RaycastFilterType.Exclude
+			rp.FilterDescendantsInstances = { character }
+			rp.IgnoreWater = true
+
+			local untilT = now() + duration
+			while now() < untilT and busy and token == my do
+				local res = workspace:Raycast(hrp.Position, dir.Unit * 3.0, rp)
+				if res and res.Instance and res.Instance.CanCollide then
+					stopMover()
+					play("DashFrontHit")
+					break
+				end
+				RunService.Heartbeat:Wait()
+			end
+		end)
+	end
+
+	task.delay(duration, function()
+		if token ~= my then return end
+		setIFrames(false)
+		stopMover()
+		busy = false
+	end)
+end
+
+local function tryDash()
+	if now() < cdDashUntil or not canAct() then return end
+	if humanoid.FloorMaterial == Enum.Material.Air then return end
+
+	cdDashUntil = now() + DASH_COOLDOWN
+	local dir, anim, doHit = dashDirAndAnim()
+	doAction(anim, dir, DASH_SPEED, DASH_TIME, doHit)
+end
+
+local function tryDodgeLeft()
+	if now() < cdDodgeUntil or not canAct() then return end
+	if humanoid.FloorMaterial == Enum.Material.Air then return end
+	if not tracks.DodgeLeft then return end
+
+	cdDodgeUntil = now() + DODGE_COOLDOWN
+	local _, r = basis()
+	doAction("DodgeLeft", -r, DODGE_SPEED, DODGE_TIME, false)
+end
+
+local function tryDodgeRight()
+	if now() < cdDodgeUntil or not canAct() then return end
+	if humanoid.FloorMaterial == Enum.Material.Air then return end
+	if not tracks.DodgeRight then return end
+
+	cdDodgeUntil = now() + DODGE_COOLDOWN
+	local _, r = basis()
+	doAction("DodgeRight", r, DODGE_SPEED, DODGE_TIME, false)
+end
+
+local function tryRoll()
+	if now() < cdRollUntil or not canAct() then return end
+	if humanoid.FloorMaterial == Enum.Material.Air then return end
+	if not tracks.FrontRoll then return end
+
+	cdRollUntil = now() + ROLL_COOLDOWN
+	local f = basis()
+	doAction("FrontRoll", f, ROLL_SPEED, ROLL_TIME, false)
+end
+
+local function onCharacter(char)
+	character = char
+	humanoid = char:WaitForChild("Humanoid", 5)
+	hrp = char:WaitForChild("HumanoidRootPart", 5)
+	if not humanoid or not hrp then return end
+
+	animator = ensureAnimator(humanoid)
+	loadAnims()
+
+	busy = false
+	cdDashUntil, cdDodgeUntil, cdRollUntil = 0, 0, 0
+	token += 1
+	setIFrames(false)
+	stopMover()
+	ensureMover()
+end
+
+if player.Character then onCharacter(player.Character) end
+player.CharacterAdded:Connect(onCharacter)
+
+ContextActionService:UnbindAction("DASH_ACTION")
+ContextActionService:UnbindAction("DODGE_L_ACTION")
+ContextActionService:UnbindAction("DODGE_R_ACTION")
+ContextActionService:UnbindAction("ROLL_ACTION")
+
+ContextActionService:BindActionAtPriority("DASH_ACTION", function(_, state)
+	if state ~= Enum.UserInputState.Begin then return end
+	if UserInputService:GetFocusedTextBox() then return end
+	tryDash()
+end, false, 9999, BINDS.Dash)
+
+ContextActionService:BindActionAtPriority("DODGE_L_ACTION", function(_, state)
+	if state ~= Enum.UserInputState.Begin then return end
+	if UserInputService:GetFocusedTextBox() then return end
+	tryDodgeLeft()
+end, false, 9999, BINDS.DodgeLeft)
+
+ContextActionService:BindActionAtPriority("DODGE_R_ACTION", function(_, state)
+	if state ~= Enum.UserInputState.Begin then return end
+	if UserInputService:GetFocusedTextBox() then return end
+	tryDodgeRight()
+end, false, 9999, BINDS.DodgeRight)
+
+ContextActionService:BindActionAtPriority("ROLL_ACTION", function(_, state)
+	if state ~= Enum.UserInputState.Begin then return end
+	if UserInputService:GetFocusedTextBox() then return end
+	tryRoll()
+end, false, 9999, BINDS.Roll)
